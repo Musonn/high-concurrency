@@ -1,117 +1,133 @@
-# Experiment E — Client Deadline and Server Cancellation
+# Next Lesson — Experiment F: Server Admission Control
 
-Experiment E shows what happens when a client gives up on a request before the
-server has finished doing its work. It compares a server that ignores client
-cancellation with one that honors it.
+D4 used a token bucket to control retry traffic. Experiment F promotes that
+idea to server admission control and compares it with an in-flight concurrency
+limit.
 
-## Fixed configuration
+The question is:
+
+> Why does a production service sometimes need both a rate limit and a
+> concurrency limit?
+
+## Goal
+
+Use burst traffic to separate two different protections:
+
+- A **rate limit** controls how quickly new work is admitted over time.
+- A **concurrency limit** caps how much work can be executing at one instant.
+
+Neither one fully provides the other protection.
+
+## Fixed server configuration
 
 ```ini
-service-time = 100ms
-max-inflight = 10
-client-deadline = 30ms
+service-time            = 100ms
+concurrency limit       = 10 requests
+rate limit              = 100 requests/s
+rate-bucket burst size  = 20 tokens
 ```
 
-The server's theoretical capacity is:
+The service can complete about `10 / 0.1s = 100 req/s` when every admitted
+request takes 100ms. The token bucket starts full, refills at 100 tokens/s,
+and never holds more than 20 tokens.
+
+Use `429 Too Many Requests` for a rate-limit rejection and `503 Service
+Unavailable` for a concurrency-limit rejection so the two decisions are
+observable separately.
+
+## Workload
+
+Disable retries. Give the client a deadline comfortably above the service time
+(for example, 2s) so client cancellation does not affect this experiment.
+
+Run two phases for every policy:
+
+1. **Burst phase:** send 200 requests simultaneously at time zero.
+2. **Sustained phase:** immediately send requests at 300 req/s for 10 seconds.
+
+Start each policy with a fresh server process so counters and rate-bucket
+tokens begin at the same state.
+
+## Admission policies
+
+### F1 — Concurrency limit only
 
 ```text
-10 / 0.1s = 100 req/s
+concurrency limit = 10
+rate limit        = disabled
 ```
 
-Every client request has a 30ms deadline. Since the server needs 100ms to
-complete normal work, an admitted request will outlive the client deadline
-unless the server stops when the request context is cancelled.
-
-## E1 — Server ignores cancellation
-
-Keep the server's work implementation as:
-
-```go
-time.Sleep(serviceTime)
-```
-
-The client times out after 30ms, but the server continues working for the full
-100ms. Its in-flight slot remains occupied until that work completes.
-
-Record:
+Admission rule:
 
 ```text
-client deadline exceeded
-server completed work
-server canceled work
+free execution slot → admit
+no free slot        → 503
 ```
 
-Expected result: client deadline failures increase while the server still
-reports completed work; canceled work should remain zero. This is wasted work
-because the client no longer needs the response.
+Expected burst behavior: at most 10 requests begin work; the rest are rejected
+immediately. This protects memory, connections, CPU, and other resources tied
+to in-flight work, but it does not smooth the arrival rate.
 
-## E2 — Server honors cancellation
-
-Replace unconditional sleeping with context-aware work:
-
-```go
-select {
-case <-time.After(serviceTime):
-	// normal completion
-
-case <-r.Context().Done():
-	// client no longer needs the work
-	return
-}
-```
-
-The sequence is now:
+### F2 — Rate limit only
 
 ```text
-client timeout at 30ms
-        ↓
-request context canceled
-        ↓
-server stops work
-        ↓
-slot released
+concurrency limit = disabled
+rate limit        = 100 req/s, burst 20
 ```
 
-Record the same counters as E1.
+Admission rule:
 
-## Run E1 and E2
-
-Run one fresh server process for each experiment so `/stats` starts at zero.
-In a second terminal, use the deadline client. It performs no retries and waits
-150ms before reading server metrics, allowing E1's in-progress work to finish.
-
-E1:
-
-```bash
-go run ./cmd/mockserver \
-  -service-time=100ms \
-  -max-inflight=10 \
-  -honor-cancellation=false
+```text
+rate token available → consume token → admit
+no rate token        → 429
 ```
 
-```bash
-go run . \
-  -rate=200 \
-  -requests=2000 \
-  -workers=100 \
-  -deadline=30ms
+Expected burst behavior: up to 20 requests begin work immediately because the
+bucket begins full. The long-term admission rate is bounded to 100 req/s, but
+there is no bound on simultaneously executing work beyond the token bucket's
+burst allowance. A larger burst setting or slower requests could therefore
+create too much in-flight work.
+
+### F3 — Both limits together
+
+```text
+concurrency limit = 10
+rate limit        = 100 req/s, burst 20
 ```
 
-E2 changes only the server flag:
+For a request to be admitted, it must pass both gates. Check concurrency first;
+if a slot is available, take a rate token. If no token is available, release
+the slot and return `429`. If no slot is available, return `503` without
+consuming a rate token.
 
-```bash
-go run ./cmd/mockserver \
-  -service-time=100ms \
-  -max-inflight=10 \
-  -honor-cancellation=true
-```
+Expected burst behavior: no more than 10 requests execute concurrently, even
+though the rate bucket has 20 initial tokens. Over time, admitted work also
+cannot exceed the 100 req/s policy.
 
-The deadline client also prints server-side accepted, completed, canceled,
-overload-rejection, current in-flight, and peak in-flight counters from
-`GET /stats`.
+## Measurements
 
-## Comparison
+Record these server counters for every run:
 
-Compare E1 and E2 using the three counters and, if useful, the observed
-in-flight occupancy. E2 should show canceled server work and earlier slot
-release, making cancellation's capacity benefit directly visible.
+| Policy | Offered | Admitted | Completed | 429 rate rejected | 503 concurrency rejected | Peak in-flight | Completion P50 | Completion P95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| F1 Concurrency only |  |  |  |  |  |  |  |  |
+| F2 Rate only |  |  |  |  |  |  |  |  |
+| F3 Both |  |  |  |  |  |  |  |  |
+
+Also record a small time series during the sustained phase (for example, once
+per second): current in-flight requests, completed requests, rate rejections,
+and concurrency rejections. The time series makes the initial burst and token
+refill behavior visible instead of hiding it in totals.
+
+## Decision guide
+
+| Limit | Protects best | Does not guarantee |
+|---|---|---|
+| Rate limit | Fair or predictable long-term arrival rate | A small number of requests in flight during a permitted burst |
+| Concurrency limit | Bounded memory, connections, and active work | A smooth or fair arrival rate over time |
+| Both | Bounded arrival rate and bounded active work | Successful requests when the configured capacity is insufficient |
+
+The expected conclusion is that the token bucket absorbs a controlled short
+burst and enforces a sustained rate, while the concurrency limit prevents that
+burst from turning into excessive simultaneous server work. Together they
+provide complementary admission control.
