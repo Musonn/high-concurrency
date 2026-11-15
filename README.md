@@ -72,7 +72,43 @@ server stops work
 slot released
 ```
 
-Record the same counters as E1
+Record the same counters as E1.
+
+## Run E1 and E2
+
+Run one fresh server process for each experiment so `/stats` starts at zero.
+In a second terminal, use the deadline client. It performs no retries and waits
+150ms before reading server metrics, allowing E1's in-progress work to finish.
+
+E1:
+
+```bash
+go run ./cmd/mockserver \
+  -service-time=100ms \
+  -max-inflight=10 \
+  -honor-cancellation=false
+```
+
+```bash
+go run . \
+  -rate=200 \
+  -requests=2000 \
+  -workers=100 \
+  -deadline=30ms
+```
+
+E2 changes only the server flag:
+
+```bash
+go run ./cmd/mockserver \
+  -service-time=100ms \
+  -max-inflight=10 \
+  -honor-cancellation=true
+```
+
+The deadline client also prints server-side accepted, completed, canceled,
+overload-rejection, current in-flight, and peak in-flight counters from
+`GET /stats`.
 
 ## Comparison
 

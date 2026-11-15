@@ -1,11 +1,12 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"math/rand"
 	"net/http"
 	"os"
 	"sort"
@@ -13,240 +14,154 @@ import (
 	"time"
 )
 
-type Result struct {
-	ID          int
-	StatusCode  int
-	ServiceTime time.Duration
-	Err         error
+type requestResult struct {
+	statusCode int
+	err        error
+	duration   time.Duration
 }
 
-type Job struct {
-	ID        int
-	CreatedAt time.Time
+type serverStats struct {
+	AcceptedWork       int64 `json:"accepted_work"`
+	CompletedWork      int64 `json:"completed_work"`
+	CanceledWork       int64 `json:"canceled_work"`
+	OverloadRejections int64 `json:"overload_rejections"`
+	InFlight           int64 `json:"in_flight"`
+	MaxInFlight        int64 `json:"max_in_flight"`
 }
 
-const requestCount = 2000
-const maxRetries = 3
-const baseBackoff = 40 * time.Millisecond
-const maxBackoff = 200 * time.Millisecond
+func fetch(client *http.Client, url string, deadline time.Duration) requestResult {
+	startedAt := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
 
-var offeredRates = []int{500, 600, 800}
-
-type attemptResult struct {
-	Result
-	Final        bool
-	BudgetDenied bool
-}
-
-// retryBudget is a token bucket shared by every worker in one offered-rate
-// run. A token is consumed before a retry begins its backoff delay.
-type retryBudget struct {
-	mu        sync.Mutex
-	rate      float64
-	capacity  float64
-	tokens    float64
-	updatedAt time.Time
-}
-
-func newRetryBudget(tokensPerSecond float64) *retryBudget {
-	now := time.Now()
-	return &retryBudget{
-		rate:      tokensPerSecond,
-		capacity:  tokensPerSecond,
-		tokens:    tokensPerSecond,
-		updatedAt: now,
-	}
-}
-
-func (b *retryBudget) take() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	now := time.Now()
-	b.tokens = min(b.capacity, b.tokens+now.Sub(b.updatedAt).Seconds()*b.rate)
-	b.updatedAt = now
-	if b.tokens < 1 {
-		return false
-	}
-	b.tokens--
-	return true
-}
-
-func validateConfig(workerCount int) error {
-	if workerCount <= 0 {
-		return errors.New("workers must be greater than zero")
-	}
-	return nil
-}
-
-func fetch(client *http.Client) (int, error) {
-	resp, err := client.Get("http://127.0.0.1:8080/work")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return 0, err
+		return requestResult{err: err, duration: time.Since(startedAt)}
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return requestResult{err: err, duration: time.Since(startedAt)}
 	}
 	defer resp.Body.Close()
-
 	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode, nil
+	return requestResult{statusCode: resp.StatusCode, duration: time.Since(startedAt)}
 }
 
-func retryDelay(retryNumber int, random *rand.Rand) time.Duration {
-	limit := baseBackoff << (retryNumber - 1)
-	if limit > maxBackoff {
-		limit = maxBackoff
-	}
-
-	return time.Duration(random.Int63n(int64(limit)))
-}
-
-func worker(client *http.Client, jobs <-chan Job, results chan<- attemptResult, random *rand.Rand, budget *retryBudget) {
-	for job := range jobs {
-		for retry := 0; ; retry++ {
-			statusCode, err := fetch(client)
-			eligibleForRetry := err == nil && statusCode == http.StatusServiceUnavailable && retry < maxRetries
-			shouldRetry := eligibleForRetry && budget.take()
-			results <- attemptResult{
-				Result: Result{
-					ID:          job.ID,
-					StatusCode:  statusCode,
-					ServiceTime: time.Since(job.CreatedAt),
-					Err:         err,
-				},
-				Final:        !shouldRetry,
-				BudgetDenied: eligibleForRetry && !shouldRetry,
-			}
-
-			if !shouldRetry {
-				break
-			}
-
-			time.Sleep(retryDelay(retry+1, random))
-		}
-	}
-}
-
-func p95(durations []time.Duration) time.Duration {
+func percentile95(durations []time.Duration) time.Duration {
 	if len(durations) == 0 {
 		return 0
 	}
 
-	sort.Slice(durations, func(i, j int) bool {
-		return durations[i] < durations[j]
-	})
-	index := (len(durations)*95+99)/100 - 1
-	return durations[index]
+	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+	return durations[(len(durations)*95+99)/100-1]
 }
 
-func runExperiment(workerCount, rate int) {
-	interval := time.Second / time.Duration(rate)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	// Buffer every original request so local admission control cannot drop work.
-	// This experiment measures the mock server's overload responses instead.
-	jobs := make(chan Job, requestCount)
-	results := make(chan attemptResult)
-	productionDuration := make(chan time.Duration, 1)
-	var wg sync.WaitGroup
-
-	client := &http.Client{
-		Timeout: 2 * time.Second,
+func getServerStats(client *http.Client, statsURL string) (serverStats, error) {
+	resp, err := client.Get(statsURL)
+	if err != nil {
+		return serverStats{}, err
 	}
-	budget := newRetryBudget(float64(rate) * 0.10)
-
-	for i := 0; i < workerCount; i++ {
-		wg.Add(1)
-
-		go func(workerID int) {
-			defer wg.Done()
-			random := rand.New(rand.NewSource(time.Now().UnixNano() + int64(workerID)))
-			worker(client, jobs, results, random, budget)
-		}(i)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return serverStats{}, fmt.Errorf("stats endpoint returned %s", resp.Status)
 	}
 
-	go func() {
-		producerStart := time.Now()
+	var stats serverStats
+	if err := json.NewDecoder(resp.Body).Decode(&stats); err != nil {
+		return serverStats{}, err
+	}
+	return stats, nil
+}
 
-		for i := 0; i < requestCount; i++ {
-			<-ticker.C
-			job := Job{
-				ID:        i,
-				CreatedAt: time.Now(),
+func main() {
+	rate := flag.Int("rate", 200, "offered original requests per second")
+	requests := flag.Int("requests", 2000, "number of original requests")
+	workers := flag.Int("workers", 100, "number of concurrent client workers")
+	deadline := flag.Duration("deadline", 30*time.Millisecond, "per-request client deadline")
+	workURL := flag.String("url", "http://127.0.0.1:8080/work", "work endpoint URL")
+	statsURL := flag.String("stats-url", "http://127.0.0.1:8080/stats", "server metrics endpoint URL")
+	drainWait := flag.Duration("drain-wait", 150*time.Millisecond, "wait after client completion before reading server metrics")
+	flag.Parse()
+
+	if *rate <= 0 || *requests <= 0 || *workers <= 0 || *deadline <= 0 || *drainWait < 0 {
+		fmt.Fprintln(os.Stderr, "rate, requests, workers, and deadline must be greater than zero; drain-wait must not be negative")
+		os.Exit(2)
+	}
+
+	jobs := make(chan struct{}, *requests)
+	results := make(chan requestResult)
+	client := &http.Client{}
+	var workersWG sync.WaitGroup
+
+	for range *workers {
+		workersWG.Add(1)
+		go func() {
+			defer workersWG.Done()
+			for range jobs {
+				results <- fetch(client, *workURL, *deadline)
 			}
-			jobs <- job
-		}
+		}()
+	}
 
+	productionDuration := make(chan time.Duration, 1)
+	go func() {
+		startedAt := time.Now()
+		ticker := time.NewTicker(time.Second / time.Duration(*rate))
+		defer ticker.Stop()
+		for range *requests {
+			<-ticker.C
+			jobs <- struct{}{}
+		}
 		close(jobs)
-		productionDuration <- time.Since(producerStart)
+		productionDuration <- time.Since(startedAt)
 	}()
 
 	go func() {
-		wg.Wait()
+		workersWG.Wait()
 		close(results)
 	}()
 
+	var okCount, unavailableCount, deadlineExceeded, otherErrors int
 	var successfulLatencies []time.Duration
-	var totalAttempts, okCount, unavailableCount, finalSuccesses, finalFailures, budgetDenials int
-
-	for attempt := range results {
-		totalAttempts++
-
+	for outcome := range results {
 		switch {
-		case attempt.Err == nil && attempt.StatusCode == http.StatusOK:
+		case outcome.err != nil && errors.Is(outcome.err, context.DeadlineExceeded):
+			deadlineExceeded++
+		case outcome.err != nil:
+			otherErrors++
+		case outcome.statusCode == http.StatusOK:
 			okCount++
-		case attempt.Err == nil && attempt.StatusCode == http.StatusServiceUnavailable:
+			successfulLatencies = append(successfulLatencies, outcome.duration)
+		case outcome.statusCode == http.StatusServiceUnavailable:
 			unavailableCount++
-		}
-
-		if !attempt.Final {
-			continue
-		}
-		if attempt.BudgetDenied {
-			budgetDenials++
-		}
-
-		if attempt.Err == nil && attempt.StatusCode == http.StatusOK {
-			finalSuccesses++
-			successfulLatencies = append(successfulLatencies, attempt.ServiceTime)
-		} else {
-			finalFailures++
+		default:
+			otherErrors++
 		}
 	}
 
 	duration := <-productionDuration
-	retries := totalAttempts - requestCount
-	efficiency := 100 * float64(finalSuccesses) / float64(totalAttempts)
-	fmt.Printf("Offered rate: %d requests/sec\n", rate)
-	fmt.Printf("Actual offered rate: %.2f requests/sec\n", float64(requestCount)/duration.Seconds())
-	fmt.Printf("Original requests: %d\n", requestCount)
-	fmt.Printf("HTTP attempts: %d\n", totalAttempts)
-	fmt.Printf("Retries: %d\n", retries)
-	fmt.Printf("Retry budget denials: %d\n", budgetDenials)
-	fmt.Printf("Amplification: %.2fx\n", float64(totalAttempts)/float64(requestCount))
-	fmt.Printf("Efficiency: %.2f%%\n", efficiency)
-	if finalSuccesses == 0 {
-		fmt.Println("Retries per successful request: n/a")
-	} else {
-		fmt.Printf("Retries per successful request: %.2f\n", float64(retries)/float64(finalSuccesses))
+	if *drainWait > 0 {
+		time.Sleep(*drainWait)
 	}
-	fmt.Printf("200 responses: %d\n", okCount)
-	fmt.Printf("503 responses: %d\n", unavailableCount)
-	fmt.Printf("Final success: %d\n", finalSuccesses)
-	fmt.Printf("Final failure: %d\n", finalFailures)
-	fmt.Printf("Failure %%: %.2f%%\n", 100*float64(finalFailures)/float64(requestCount))
-	fmt.Printf("Success P95: %v\n", p95(successfulLatencies))
-}
+	stats, statsErr := getServerStats(client, *statsURL)
 
-func main() {
-	workerCount := flag.Int("workers", 100, "number of concurrent workers")
-	flag.Parse()
-	if err := validateConfig(*workerCount); err != nil {
-		fmt.Fprintf(os.Stderr, "invalid configuration: %v\n", err)
-		os.Exit(2)
+	fmt.Printf("Actual offered rate: %.2f requests/sec\n", float64(*requests)/duration.Seconds())
+	fmt.Printf("Original requests: %d\n", *requests)
+	fmt.Printf("Client 200 responses: %d\n", okCount)
+	fmt.Printf("Client 503 responses: %d\n", unavailableCount)
+	fmt.Printf("Client deadline exceeded: %d\n", deadlineExceeded)
+	fmt.Printf("Other client errors: %d\n", otherErrors)
+	fmt.Printf("Client success P95: %v\n", percentile95(successfulLatencies))
+	if statsErr != nil {
+		fmt.Printf("Server metrics error: %v\n", statsErr)
+		return
 	}
 
-	for _, rate := range offeredRates {
-		runExperiment(*workerCount, rate)
-		fmt.Println()
-	}
+	fmt.Printf("Server accepted work: %d\n", stats.AcceptedWork)
+	fmt.Printf("Server completed work: %d\n", stats.CompletedWork)
+	fmt.Printf("Server canceled work: %d\n", stats.CanceledWork)
+	fmt.Printf("Server overload rejections: %d\n", stats.OverloadRejections)
+	fmt.Printf("Server in-flight: %d\n", stats.InFlight)
+	fmt.Printf("Server max in-flight: %d\n", stats.MaxInFlight)
 }
