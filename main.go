@@ -25,6 +25,7 @@ type serverStats struct {
 	CompletedWork      int64 `json:"completed_work"`
 	CanceledWork       int64 `json:"canceled_work"`
 	OverloadRejections int64 `json:"overload_rejections"`
+	RateRejections     int64 `json:"rate_rejections"`
 	InFlight           int64 `json:"in_flight"`
 	MaxInFlight        int64 `json:"max_in_flight"`
 }
@@ -122,7 +123,7 @@ func main() {
 		close(results)
 	}()
 
-	var okCount, unavailableCount, deadlineExceeded, otherErrors int
+	var okCount, unavailableCount, rateLimitedCount, deadlineExceeded, otherErrors int
 	var successfulLatencies []time.Duration
 	for outcome := range results {
 		switch {
@@ -135,6 +136,8 @@ func main() {
 			successfulLatencies = append(successfulLatencies, outcome.duration)
 		case outcome.statusCode == http.StatusServiceUnavailable:
 			unavailableCount++
+		case outcome.statusCode == http.StatusTooManyRequests:
+			rateLimitedCount++
 		default:
 			otherErrors++
 		}
@@ -150,6 +153,7 @@ func main() {
 	fmt.Printf("Original requests: %d\n", *requests)
 	fmt.Printf("Client 200 responses: %d\n", okCount)
 	fmt.Printf("Client 503 responses: %d\n", unavailableCount)
+	fmt.Printf("Client 429 responses: %d\n", rateLimitedCount)
 	fmt.Printf("Client deadline exceeded: %d\n", deadlineExceeded)
 	fmt.Printf("Other client errors: %d\n", otherErrors)
 	fmt.Printf("Client success P95: %v\n", percentile95(successfulLatencies))
@@ -162,6 +166,7 @@ func main() {
 	fmt.Printf("Server completed work: %d\n", stats.CompletedWork)
 	fmt.Printf("Server canceled work: %d\n", stats.CanceledWork)
 	fmt.Printf("Server overload rejections: %d\n", stats.OverloadRejections)
+	fmt.Printf("Server rate rejections: %d\n", stats.RateRejections)
 	fmt.Printf("Server in-flight: %d\n", stats.InFlight)
 	fmt.Printf("Server max in-flight: %d\n", stats.MaxInFlight)
 }
