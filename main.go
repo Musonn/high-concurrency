@@ -49,13 +49,13 @@ func fetch(client *http.Client, url string, deadline time.Duration) requestResul
 	return requestResult{statusCode: resp.StatusCode, duration: time.Since(startedAt)}
 }
 
-func percentile95(durations []time.Duration) time.Duration {
+func percentile(durations []time.Duration, percent int) time.Duration {
 	if len(durations) == 0 {
 		return 0
 	}
 
 	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
-	return durations[(len(durations)*95+99)/100-1]
+	return durations[(len(durations)*percent+99)/100-1]
 }
 
 func getServerStats(client *http.Client, statsURL string) (serverStats, error) {
@@ -78,6 +78,7 @@ func getServerStats(client *http.Client, statsURL string) (serverStats, error) {
 func main() {
 	rate := flag.Int("rate", 200, "offered original requests per second")
 	requests := flag.Int("requests", 2000, "number of original requests")
+	burst := flag.Int("burst", 0, "requests to dispatch immediately before rate-paced requests")
 	workers := flag.Int("workers", 100, "number of concurrent client workers")
 	deadline := flag.Duration("deadline", 30*time.Millisecond, "per-request client deadline")
 	workURL := flag.String("url", "http://127.0.0.1:8080/work", "work endpoint URL")
@@ -85,8 +86,8 @@ func main() {
 	drainWait := flag.Duration("drain-wait", 150*time.Millisecond, "wait after client completion before reading server metrics")
 	flag.Parse()
 
-	if *rate <= 0 || *requests <= 0 || *workers <= 0 || *deadline <= 0 || *drainWait < 0 {
-		fmt.Fprintln(os.Stderr, "rate, requests, workers, and deadline must be greater than zero; drain-wait must not be negative")
+	if *rate <= 0 || *requests <= 0 || *burst < 0 || *burst > *requests || *workers <= 0 || *deadline <= 0 || *drainWait < 0 {
+		fmt.Fprintln(os.Stderr, "rate, requests, workers, and deadline must be greater than zero; burst must be between zero and requests; drain-wait must not be negative")
 		os.Exit(2)
 	}
 
@@ -108,9 +109,12 @@ func main() {
 	productionDuration := make(chan time.Duration, 1)
 	go func() {
 		startedAt := time.Now()
+		for range *burst {
+			jobs <- struct{}{}
+		}
 		ticker := time.NewTicker(time.Second / time.Duration(*rate))
 		defer ticker.Stop()
-		for range *requests {
+		for range *requests - *burst {
 			<-ticker.C
 			jobs <- struct{}{}
 		}
@@ -149,14 +153,20 @@ func main() {
 	}
 	stats, statsErr := getServerStats(client, *statsURL)
 
-	fmt.Printf("Actual offered rate: %.2f requests/sec\n", float64(*requests)/duration.Seconds())
+	if *burst > 0 {
+		fmt.Printf("Burst requests: %d\n", *burst)
+		fmt.Printf("Actual sustained offered rate: %.2f requests/sec\n", float64(*requests-*burst)/duration.Seconds())
+	} else {
+		fmt.Printf("Actual offered rate: %.2f requests/sec\n", float64(*requests)/duration.Seconds())
+	}
 	fmt.Printf("Original requests: %d\n", *requests)
 	fmt.Printf("Client 200 responses: %d\n", okCount)
 	fmt.Printf("Client 503 responses: %d\n", unavailableCount)
 	fmt.Printf("Client 429 responses: %d\n", rateLimitedCount)
 	fmt.Printf("Client deadline exceeded: %d\n", deadlineExceeded)
 	fmt.Printf("Other client errors: %d\n", otherErrors)
-	fmt.Printf("Client success P95: %v\n", percentile95(successfulLatencies))
+	fmt.Printf("Client success P50: %v\n", percentile(successfulLatencies, 50))
+	fmt.Printf("Client success P95: %v\n", percentile(successfulLatencies, 95))
 	if statsErr != nil {
 		fmt.Printf("Server metrics error: %v\n", statsErr)
 		return
