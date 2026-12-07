@@ -67,4 +67,29 @@ Each cell is `completed / in-flight / 429 / 503` at the indicated second.
 
 ## Observation
 
-F1 drained all 10 slots while F2 drained all tokens. F3 result looks similar to F1. This is because the initial 200-request burst used all 10 slots; the concurrency capacity ≈ rate limit 100 req/s. Therefore all slots are busy while the token bucket is not empty. 2 gates become useful when the concurrency capcity is higher.
+F1 exhausted the ten execution slots, whereas F2 exhausted available rate
+tokens. F3 closely resembled F1 because the initial 200-request burst filled
+all ten slots. With 100ms service time, the concurrency limit supplies roughly
+`10 / 0.1s = 100 req/s` of capacity—the same as the token refill rate. The
+slots therefore remained full before the token bucket could become the
+limiting gate.
+
+The two limits become independently visible when their thresholds differ. For
+example, a higher concurrency limit or shorter service time would allow the
+rate limit to bind first.
+
+## Result
+
+The rate limiter controls how quickly new work may be admitted. It bounds
+traffic volume over time and can enforce API quotas, fairness, and a controlled
+burst allowance.
+
+The concurrency limiter controls how much work may execute at once. It bounds
+the resources consumed by active work, including memory, database connections,
+CPU-intensive processing, and downstream connections.
+
+In a real system, service time varies. If requests complete faster than 100ms,
+the server can free slots quickly enough for the rate limit to become the
+binding control. If requests take longer than 100ms, slots remain occupied for
+longer and the concurrency limit becomes the binding control. Using both limits
+therefore protects both the admission rate and the amount of active work.
